@@ -1,315 +1,309 @@
-import os
-import json
+import sys
 import time
-import random
+from matplotlib import pyplot as plt
 import numpy as np
-
 import tensorflow as tf
 from tensorflow import keras
-from tensorflow.keras import layers
 
-try:
-    import keras_tuner as kt
-except Exception:
-    try:
-        import kerastuner as kt
-    except Exception as e2:
-        raise RuntimeError("Install keras-tuner") from e2
+import keras_tuner as kt
 
-import matplotlib.pyplot as plt
-from sklearn.metrics import confusion_matrix, ConfusionMatrixDisplay
-import pandas as pd
+from RandomSearchTuner import RandomSearchTuner
 
-SEED = 42
-np.random.seed(SEED)
-random.seed(SEED)
-tf.random.set_seed(SEED)
 
-ART_DIR = os.environ.get("KT_ART_DIR", "artifacts")      
-FIG_DIR = os.environ.get("KT_FIG_DIR", "figures")       
-MAX_TRIALS = int(os.environ.get("KT_MAX_TRIALS", "16"))  
-EXECUTIONS_PER_TRIAL = int(os.environ.get("KT_EXEC_PER_TRIAL", "1"))
-KEEP_TOP = int(os.environ.get("KT_KEEP_TOP", "3"))     
-USE_MP = os.environ.get("KT_MIXED_PRECISION", "0") == "1"
+def set_seeds(seed: int = 42) -> None:
+    np.random.seed(seed)
+    tf.random.set_seed(seed)
 
-os.makedirs(FIG_DIR, exist_ok=True)
-os.makedirs(ART_DIR, exist_ok=True)
 
-if USE_MP:
-    try:
-        from tensorflow.keras import mixed_precision
-        mixed_precision.set_global_policy("mixed_float16")
-        print("[Info] Mixed precision enabled (mixed_float16).")
-    except Exception as e:
-        print("[Warn] Could not enable mixed precision:", e)
+def load_and_preprocess_mnist():
+    (X_train_full, y_train_full), (X_test, y_test) = keras.datasets.mnist.load_data()
 
-(x_train, y_train), (x_test, y_test) = keras.datasets.mnist.load_data()
-x_train = x_train.astype("float32") / 255.0
-x_test  = x_test.astype("float32") / 255.0
-x_train = x_train.reshape((-1, 28 * 28))
-x_test  = x_test.reshape((-1, 28 * 28))
+    X_train_full = X_train_full.astype("float32") / 255.0
+    X_test = X_test.astype("float32") / 255.0
 
-x_train, x_val = x_train[:-10000], x_train[-10000:]
-y_train, y_val = y_train[:-10000], y_train[-10000:]
+    X_valid = X_train_full[:5000]
+    y_valid = y_train_full[:5000]
+    X_train = X_train_full[5000:]
+    y_train = y_train_full[5000:]
 
-num_classes = 10
-input_dim = 28 * 28
+    return (X_train, y_train), (X_valid, y_valid), (X_test, y_test)
 
-def build_mlp(hp: kt.HyperParameters) -> keras.Model:
-    model = keras.Sequential(name="mnist_mlp")
 
-    use_batchnorm = hp.Boolean("use_batchnorm", default=True)
+def build_baseline_model(input_shape=(28, 28)) -> keras.Model:
+    model = keras.models.Sequential([
+        keras.layers.Flatten(input_shape=input_shape),
+        keras.layers.Dense(300, activation="relu"),
+        keras.layers.Dense(100, activation="relu"),
+        keras.layers.Dense(10, activation="softmax"),
+    ])
 
-    model.add(layers.Input(shape=(input_dim,), name="input"))
-    if use_batchnorm:
-        model.add(layers.BatchNormalization(name="bn_input"))
-
-    n_hidden = hp.Int("n_hidden", min_value=2, max_value=5, step=1)
-    for i in range(n_hidden):
-        units = hp.Int(f"units_{i+1}", min_value=64, max_value=448, step=64)
-        model.add(layers.Dense(units, kernel_initializer="he_normal", name=f"dense_{i+1}"))
-
-        act = hp.Choice(f"activation_{i+1}", values=["relu", "gelu"], default="relu")
-        if act == "relu":
-            model.add(layers.Activation("relu", name=f"act_{i+1}"))
-        else:
-            try:
-                model.add(layers.Activation(tf.keras.activations.gelu, name=f"act_{i+1}"))
-            except Exception:
-                model.add(layers.Activation("relu", name=f"act_{i+1}_relu_fallback"))
-
-        dropout_rate = hp.Float(f"dropout_{i+1}", min_value=0.0, max_value=0.4, step=0.1, default=0.1)
-        if dropout_rate > 0:
-            model.add(layers.Dropout(dropout_rate, name=f"dropout_{i+1}"))
-
-    model.add(layers.Dense(num_classes, name="logits"))
-    model.add(layers.Activation("softmax", dtype="float32", name="output"))
-
-    lr = hp.Float("learning_rate", min_value=1e-4, max_value=5e-3, sampling="log", default=1e-3)
-    optimizer = keras.optimizers.Adam(learning_rate=lr)
-    model.compile(optimizer=optimizer, loss="sparse_categorical_crossentropy", metrics=["accuracy"])
+    model.compile(
+        loss="sparse_categorical_crossentropy",
+        optimizer=keras.optimizers.SGD(learning_rate=0.01),
+        metrics=["accuracy"],
+    )
     return model
 
-class _HistoryCapture(keras.callbacks.Callback):
-    def __init__(self):
-        super().__init__()
-        self.val_acc = []
 
-    def on_epoch_end(self, epoch, logs=None):
-        logs = logs or {}
-        self.val_acc.append(logs.get("val_accuracy"))
+def train_baseline_model(X_train, y_train, X_valid, y_valid):
+    model = build_baseline_model(input_shape=(28, 28))
 
-class TimingTuner(kt.RandomSearch):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._trial_info = {}
+    print("\nTraining baseline MLP model")
+    start_time = time.perf_counter()
+    history = model.fit(X_train, y_train, epochs=20, batch_size=128, validation_data=(X_valid, y_valid),
+        verbose=2,
+    )
+    training_time = time.perf_counter() - start_time
+    print(f"Baseline training time: {training_time:.2f} seconds")
+    return model, history, training_time
 
-    def run_trial(self, trial, *args, **kwargs):
-        hp = trial.hyperparameters
-        batch_size = hp.Choice("batch_size", values=[96, 128, 192, 256], default=128)
 
-        user_callbacks = list(kwargs.get("callbacks", []))
-        early_stopping = keras.callbacks.EarlyStopping(
-            monitor="val_accuracy", mode="max", patience=4, restore_best_weights=True, verbose=0
+def build_tunable_model(hp: kt.HyperParameters) -> keras.Model:
+    n_hidden = hp.Int("n_hidden", min_value=1, max_value=10, step=1)
+    units = hp.Int("units", min_value=64, max_value=1024, step=64)
+    learning_rate = hp.Float("learning_rate", min_value=1e-5, max_value=1e-3, sampling="log")
+
+    model = keras.models.Sequential()
+    model.add(keras.layers.Flatten(input_shape=(28, 28)))
+
+    for _ in range(n_hidden):
+        model.add(keras.layers.Dense(units=units, activation="relu"))
+
+    model.add(keras.layers.Dense(10, activation="softmax"))
+
+    optimizer = keras.optimizers.Adam(learning_rate=learning_rate)
+    model.compile(loss="sparse_categorical_crossentropy", optimizer=optimizer, metrics=["accuracy"])
+    return model
+
+
+def run_hyperparameter_tuning(X_train, y_train, X_valid, y_valid, max_trials=15):
+    tuner = RandomSearchTuner(hypermodel=build_tunable_model, objective="val_accuracy",
+        max_trials=max_trials, executions_per_trial=1, directory="mnist_mlp_kerastuner",
+        project_name="deep_mlp_random_search", overwrite=True)
+
+    print("\nHyperparameter tuning with Keras Tuner (RandomSearch)")
+    tuner.search(X_train, y_train, epochs=20, validation_data=(X_valid, y_valid), verbose=2)
+
+    tuner.results_summary()
+    return tuner
+
+
+def train_best_model(tuner, X_train, y_train, X_valid, y_valid):
+    best_hp = tuner.get_best_hyperparameters(1)[0]
+    print("\nBest hyperparameters found")
+    for hp_name in best_hp.values.keys():
+        print(f"{hp_name}: {best_hp.get(hp_name)}")
+
+    best_model = tuner.hypermodel.build(best_hp)
+
+    batch_size = best_hp.get("batch_size")
+    if batch_size is None:
+        batch_size = 128
+
+    print("\nTraining best-found MLP model")
+    start_time = time.perf_counter()
+    history = best_model.fit(X_train, y_train, epochs=20, batch_size=batch_size, 
+        validation_data=(X_valid, y_valid), verbose=2)
+    training_time = time.perf_counter() - start_time
+    print(f"Tuned model training time: {training_time:.2f} seconds")
+
+    return best_model, history, training_time, best_hp
+
+
+
+def get_convergence_epoch(history, threshold=0.001):
+    val_acc = np.array(history.history["val_accuracy"])
+    improvements = val_acc[1:] - val_acc[:-1]
+
+    count = 0
+    for _, imp in enumerate(improvements):
+        if imp < threshold:
+            count += 1
+        else:
+            count = 0
+    
+    return len(val_acc)
+
+def plot_learning_curves(history_baseline, history_tuned, save_prefix="mnist_mlp"):
+    plt.figure()
+    epochs_b = range(1, len(history_baseline.history["accuracy"]) + 1)
+    epochs_t = range(1, len(history_tuned.history["accuracy"]) + 1)
+
+    plt.plot(epochs_b, history_baseline.history["accuracy"], label="Baseline train acc")
+    plt.plot(epochs_b, history_baseline.history["val_accuracy"], label="Baseline val acc")
+    plt.plot(epochs_t, history_tuned.history["accuracy"], label="Tuned train acc")
+    plt.plot(epochs_t, history_tuned.history["val_accuracy"], label="Tuned val acc")
+
+    plt.xlabel("Epoch")
+    plt.ylabel("Accuracy")
+    plt.title("Learning curves – baseline vs tuned MLP")
+    plt.legend()
+    plt.grid(True)
+    plt.savefig(f"{save_prefix}_learning_curves_accuracy.png", dpi=300)
+
+    plt.figure()
+    plt.plot(epochs_b, history_baseline.history["loss"], label="Baseline train loss")
+    plt.plot(epochs_b, history_baseline.history["val_loss"], label="Baseline val loss")
+    plt.plot(epochs_t, history_tuned.history["loss"], label="Tuned train loss")
+    plt.plot(epochs_t, history_tuned.history["val_loss"], label="Tuned val loss")
+
+    plt.xlabel("Epoch")
+    plt.ylabel("Loss")
+    plt.title("Learning curves - baseline vs tuned MLP")
+    plt.legend()
+    plt.grid(True)
+    plt.savefig(f"{save_prefix}_learning_curves_loss.png", dpi=300)
+
+    plt.close("all")
+
+def plot_model_comparison_bars(baseline_acc, best_acc, baseline_time, best_time, save_prefix="mnist_mlp"):
+    models = ["Baseline", "Tuned"]
+
+    plt.figure()
+
+    acc_values = [baseline_acc, best_acc]
+
+    bars = plt.bar(models, acc_values)
+
+    min_acc = min(acc_values)
+    max_acc = max(acc_values)
+    margin = (max_acc - min_acc) * 0.5 if max_acc != min_acc else 0.01
+    plt.ylim(min_acc - margin, max_acc + margin)
+
+    for bar, value in zip(bars, acc_values):
+        plt.text(
+            bar.get_x() + bar.get_width() / 2,
+            bar.get_height(),
+            f"{value:.4f}",
+            ha="center",
+            va="bottom",
+            fontsize=10,
+            fontweight="bold",
         )
-        reduce_lr = keras.callbacks.ReduceLROnPlateau(
-            monitor="val_loss", factor=0.5, patience=2, min_lr=1e-5, verbose=0
+
+    plt.ylabel("Test accuracy")
+    plt.title("Baseline vs Tuned MLP - Test Accuracy")
+    plt.grid(True, axis="y", linestyle="--", alpha=0.6)
+    plt.tight_layout()
+    plt.savefig(f"{save_prefix}_baseline_vs_tuned_accuracy_zoomed.png", dpi=300)
+    plt.close()
+
+    plt.figure()
+
+    time_values = [baseline_time, best_time]
+    bars = plt.bar(models, time_values)
+
+    min_time = min(time_values)
+    max_time = max(time_values)
+    margin = (max_time - min_time) * 0.3 if max_time != min_time else 1.0
+    plt.ylim(min_time - margin, max_time + margin)
+
+    for bar, value in zip(bars, time_values):
+        plt.text(
+            bar.get_x() + bar.get_width() / 2,
+            bar.get_height(),
+            f"{value:.2f}s",
+            ha="center",
+            va="bottom",
+            fontsize=10,
+            fontweight="bold",
         )
-        hist_cap = _HistoryCapture()
 
-        kwargs["callbacks"] = user_callbacks + [early_stopping, reduce_lr, hist_cap]
-        kwargs["batch_size"] = batch_size
+    plt.ylabel("Training time (seconds)")
+    plt.title("Baseline vs Tuned MLP - Training Time")
+    plt.grid(True, axis="y", linestyle="--", alpha=0.6)
+    plt.tight_layout()
+    plt.savefig(f"{save_prefix}_baseline_vs_tuned_time_zoomed.png", dpi=300)
+    plt.close()
 
-        t0 = time.time()
-        history = super().run_trial(trial, *args, **kwargs)
-        t1 = time.time()
-
-        val_hist = [v for v in hist_cap.val_acc if v is not None]
-        best_val_acc = max(val_hist) if val_hist else None
-        epochs_run = len(val_hist) if val_hist else None
-
-        convergence_epoch = None
-        if best_val_acc is not None and val_hist:
-            threshold = 0.98 * best_val_acc
-            for i, v in enumerate(val_hist, start=1):
-                if v is not None and v >= threshold:
-                    convergence_epoch = i
-                    break
-
-        self._trial_info[trial.trial_id] = {
-            "total_train_sec": (t1 - t0),
-            "epochs_run": epochs_run,
-            "convergence_epoch_98pct": convergence_epoch,
-            "best_val_accuracy_from_cb": best_val_acc,
-        }
-        return history
-
-tuner = TimingTuner(
-    build_mlp,
-    objective=kt.Objective("val_accuracy", direction="max"),
-    max_trials=MAX_TRIALS,
-    executions_per_trial=EXECUTIONS_PER_TRIAL,
-    directory=ART_DIR,
-    project_name="mnist_mlp_random_search",
-    seed=SEED,
-    overwrite=True,
-)
-
-fit_args = dict(
-    x=x_train,
-    y=y_train,
-    validation_data=(x_val, y_val),
-    epochs=35,
-    verbose=2,
-)
-
-search_t0 = time.time()
-tuner.search(**fit_args)
-tuning_time_s = time.time() - search_t0
-
-rows = []
-for trial_id, trial in tuner.oracle.trials.items():
-    vals = trial.hyperparameters.values.copy()
-    vals["trial_id"] = trial_id
-
-    try:
-        kt_best = trial.metrics.get_best_value("val_accuracy")
-    except Exception:
-        kt_best = None
-    vals["best_val_accuracy"] = kt_best
-
-    info = getattr(tuner, "_trial_info", {}).get(trial_id, {})
-    vals["total_train_sec"] = info.get("total_train_sec")
-    vals["epochs_run"] = info.get("epochs_run")
-    vals["convergence_epoch_98pct"] = info.get("convergence_epoch_98pct")
-    if vals["best_val_accuracy"] is None:
-        vals["best_val_accuracy"] = info.get("best_val_accuracy_from_cb")
-
-    rows.append(vals)
-
-df_trials = pd.DataFrame(rows)
-trials_csv = os.path.join(ART_DIR, "tuner_summary.csv")
-df_trials.to_csv(trials_csv, index=False)
-
-best_hp = tuner.get_best_hyperparameters(1)[0]
-best_model = tuner.hypermodel.build(best_hp)
-
-early_stopping_final = keras.callbacks.EarlyStopping(
-    monitor="val_accuracy", mode="max", patience=5, restore_best_weights=True, verbose=1
-)
-reduce_lr_final = keras.callbacks.ReduceLROnPlateau(
-    monitor="val_loss", factor=0.5, patience=2, min_lr=1e-5, verbose=1
-)
-
-x_train_full = np.concatenate([x_train, x_val], axis=0)
-y_train_full = np.concatenate([y_train, y_val], axis=0)
-final_batch_size = best_hp.get("batch_size") if "batch_size" in best_hp.values else 128
-
-hist = best_model.fit(
-    x_train_full, y_train_full,
-    validation_split=0.1,
-    epochs=60,
-    batch_size=final_batch_size,
-    callbacks=[early_stopping_final, reduce_lr_final],
-    verbose=2,
-)
-
-test_loss, test_acc = best_model.evaluate(x_test, y_test, verbose=0)
-print("\n===== FINAL EVALUATION =====")
-print(json.dumps(best_hp.values, indent=2))
-print(f"Tuning time: {tuning_time_s/60:.2f} min")
-print(f"Test accuracy: {test_acc*100:.2f}%")
-
-with open(os.path.join(ART_DIR, "best_hyperparameters.json"), "w") as f:
-    json.dump(best_hp.values, f, indent=2)
-best_model.save(os.path.join(ART_DIR, "best_model.h5"))
-
-def save_learning_curves(history, stub):
-    plt.figure()
-    plt.plot(history.history.get("accuracy", []), label="train_acc")
-    plt.plot(history.history.get("val_accuracy", []), label="val_acc")
-    plt.xlabel("Epoch"); plt.ylabel("Accuracy"); plt.title("Learning Curve (Accuracy)")
-    plt.legend(); plt.grid(True, linestyle="--", alpha=0.4); plt.tight_layout()
-    plt.savefig(os.path.join(FIG_DIR, f"{stub}_acc.png"), dpi=150); plt.close()
+def plot_convergence_comparison(baseline_conv_epoch, best_conv_epoch, save_prefix="mnist_mlp"):
+    models = ["Baseline", "Tuned"]
+    conv_values = [baseline_conv_epoch, best_conv_epoch]
 
     plt.figure()
-    plt.plot(history.history.get("loss", []), label="train_loss")
-    plt.plot(history.history.get("val_loss", []), label="val_loss")
-    plt.xlabel("Epoch"); plt.ylabel("Loss"); plt.title("Learning Curve (Loss)")
-    plt.legend(); plt.grid(True, linestyle="--", alpha=0.4); plt.tight_layout()
-    plt.savefig(os.path.join(FIG_DIR, f"{stub}_loss.png"), dpi=150); plt.close()
+    bars = plt.bar(models, conv_values)
 
-save_learning_curves(hist, "learning_curve_best_model")
+    min_conv = min(conv_values)
+    max_conv = max(conv_values)
+    margin = (max_conv - min_conv) * 0.3 if max_conv != min_conv else 1.0
+    lower = max(0, min_conv - margin)
+    upper = max_conv + margin
+    plt.ylim(lower, upper)
 
-y_pred = np.argmax(best_model.predict(x_test, verbose=0), axis=1)
-cm = confusion_matrix(y_test, y_pred, labels=list(range(num_classes)))
-disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=list(range(num_classes)))
-plt.figure()
-disp.plot(values_format="d")
-plt.title("Confusion Matrix (Test)")
-plt.tight_layout()
-plt.savefig(os.path.join(FIG_DIR, "confusion_matrix.png"), dpi=150)
-plt.close()
+    for bar, value in zip(bars, conv_values):
+        plt.text(
+            bar.get_x() + bar.get_width() / 2,
+            bar.get_height(),
+            f"{int(value)}",
+            ha="center",
+            va="bottom",
+            fontsize=10,
+            fontweight="bold",
+        )
 
-def scatter_hp(df, hp_name, title, filename):
-    if hp_name in df.columns and "best_val_accuracy" in df.columns:
-        x = df[hp_name]
-        if not np.issubdtype(x.dtype, np.number):
-            x = pd.Categorical(x).codes
-        y = df["best_val_accuracy"]
-        plt.figure()
-        plt.scatter(x, y, alpha=0.75)
-        plt.xlabel(hp_name); plt.ylabel("Best Val Accuracy"); plt.title(title)
-        plt.grid(True, linestyle="--", alpha=0.4); plt.tight_layout()
-        plt.savefig(os.path.join(FIG_DIR, filename), dpi=150); plt.close()
+    plt.ylabel("Epoch of best validation accuracy")
+    plt.title("Baseline vs Tuned MLP - Convergence (Epochs)")
+    plt.grid(True, axis="y", linestyle="--", alpha=0.6)
+    plt.tight_layout()
+    plt.savefig(f"{save_prefix}_baseline_vs_tuned_convergence.png", dpi=300)
+    plt.close()
 
-scatter_hp(df_trials, "n_hidden", "Val Accuracy vs. #Hidden Layers", "hp_n_hidden_vs_acc.png")
-scatter_hp(df_trials, "units_1", "Val Accuracy vs. Units (Layer 1)", "hp_units1_vs_acc.png")
-scatter_hp(df_trials, "batch_size", "Val Accuracy vs. Batch Size", "hp_batchsize_vs_acc.png")
-scatter_hp(df_trials, "learning_rate", "Val Accuracy vs. Learning Rate", "hp_lr_vs_acc.png")
 
-def scatter_xy(df, xcol, ycol, title, filename, xlabel=None, ylabel=None):
-    if xcol in df.columns and ycol in df.columns:
-        plt.figure()
-        plt.scatter(df[xcol], df[ycol], alpha=0.75)
-        plt.xlabel(xlabel or xcol); plt.ylabel(ylabel or ycol); plt.title(title)
-        plt.grid(True, linestyle="--", alpha=0.4); plt.tight_layout()
-        plt.savefig(os.path.join(FIG_DIR, filename), dpi=150); plt.close()
+set_seeds(42)
 
-scatter_xy(df_trials, "total_train_sec", "best_val_accuracy",
-           "Training Time vs Best Val Accuracy", "time_vs_valacc.png",
-           xlabel="Total Train Time (s)", ylabel="Best Val Accuracy")
+# 1. Load data
+(X_train, y_train), (X_valid, y_valid), (X_test, y_test) = load_and_preprocess_mnist()
 
-scatter_xy(df_trials, "convergence_epoch_98pct", "best_val_accuracy",
-           "Convergence (Epochs to 98% of Best Val Acc) vs Accuracy", "convergence_vs_valacc.png",
-           xlabel="Epochs to 98% of Trial Best Val Acc", ylabel="Best Val Accuracy")
+# 2. Baseline model
+baseline_model, baseline_history, baseline_train_time = train_baseline_model(
+    X_train, y_train, X_valid, y_valid
+)
+baseline_test_loss, baseline_test_acc = baseline_model.evaluate(
+    X_test, y_test, verbose=0
+)
+baseline_conv_epoch = get_convergence_epoch(baseline_history)
 
-def bar_topk(df, k=KEEP_TOP):
-    df_ok = df.dropna(subset=["best_val_accuracy", "total_train_sec"]).copy()
-    df_ok = df_ok.sort_values("best_val_accuracy", ascending=False).head(k)
-    if df_ok.empty:
-        return
-    idx = np.arange(len(df_ok))
-    width = 0.4
-    plt.figure()
-    plt.bar(idx - width/2, df_ok["best_val_accuracy"].values, width, label="Best Val Acc")
-    plt.bar(idx + width/2, df_ok["total_train_sec"].values, width, label="Train Time (s)")
-    plt.xticks(idx, df_ok["trial_id"].astype(str), rotation=30, ha="right")
-    plt.ylabel("Value"); plt.title(f"Top-{k} Trials: Accuracy & Time")
-    plt.legend(); plt.grid(True, linestyle="--", alpha=0.4, axis="y"); plt.tight_layout()
-    plt.savefig(os.path.join(FIG_DIR, "topk_trials_acc_and_time.png"), dpi=150); plt.close()
+# 3. Hyperparameter tuning with Keras Tuner (RandomSearch)
+tuner = run_hyperparameter_tuning(X_train, y_train, X_valid, y_valid, max_trials=15)
 
-bar_topk(df_trials, k=KEEP_TOP)
+# 4. Train the best model from tuner
+best_model, best_history, best_train_time, best_hp = train_best_model(
+    tuner, X_train, y_train, X_valid, y_valid
+)
+best_test_loss, best_test_acc = best_model.evaluate(X_test, y_test, verbose=0)
+best_conv_epoch = get_convergence_epoch(best_history)
 
-with open(os.path.join(ART_DIR, "summary.txt"), "w") as f:
-    f.write("Hyperparameter Tuning of a Deep MLP on the MNIST Dataset Using Keras Tuner\n")
-    f.write("="*75 + "\n")
-    f.write(f"Tuning time (s): {tuning_time_s:.2f}\n")
-    f.write(f"Best hyperparameters:\n{json.dumps(best_hp.values, indent=2)}\n")
-    f.write(f"Test accuracy: {test_acc*100:.2f}%\n")
+# 5. Plotting performance
+plot_learning_curves(baseline_history, best_history, save_prefix="mnist_mlp")
+plot_model_comparison_bars(baseline_test_acc, best_test_acc, baseline_train_time, best_train_time,
+    save_prefix="mnist_mlp")
+plot_convergence_comparison(baseline_conv_epoch, best_conv_epoch, save_prefix="mnist_mlp")
 
-print("\nArtifacts saved:")
-print(" - Trials CSV:", os.path.abspath(os.path.join(ART_DIR, "tuner_summary.csv")))
-print(" - Best HP JSON:", os.path.abspath(os.path.join(ART_DIR, "best_hyperparameters.json")))
-print(" - Best Model:", os.path.abspath(os.path.join(ART_DIR, "best_model.h5")))
+# 6. Results and comparison
+print("\nRESULTS")
+print("Baseline model:")
+print(f"  Test accuracy:        {baseline_test_acc:.4f}")
+print(f"  Training time:        {baseline_train_time:.2f} seconds")
+print(f"  Convergence epoch*:   {baseline_conv_epoch}")
 
+print("\nTuned deep MLP model:")
+print(f"  Test accuracy:        {best_test_acc:.4f}")
+print(f"  Training time:        {best_train_time:.2f} seconds")
+print(f"  Convergence epoch*:   {best_conv_epoch}")
+
+print("Best hyperparameters chosen by Keras Tuner:")
+for hp_name in best_hp.values.keys():
+    print(f"  {hp_name}: {best_hp.get(hp_name)}")
+
+print("\nRelative improvement over baseline (accuracy):")
+acc_improvement = best_test_acc - baseline_test_acc
+print(f"  Accuracy diff (tuned - baseline): {acc_improvement:.4f}")
+
+if acc_improvement > 0:
+    print("  The tuned deep MLP model outperforms the baseline model.")
+elif acc_improvement < 0:
+    print("  The baseline model performs better; tuning did not improve accuracy.")
+else:
+    print("  Both models achieve the same test accuracy.")
+
+print("\nDone.")
